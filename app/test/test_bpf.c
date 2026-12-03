@@ -715,6 +715,138 @@ test_shift1_check(uint64_t rc, const void *arg)
 	return cmp_res(__func__, 1, rc, dve.out, dvt->out, sizeof(dve.out));
 }
 
+/*
+ * shifts by counts at or past the operand width: RFC 9669 masks
+ * the count with 31 for BPF_ALU and with 63 for EBPF_ALU64.
+ */
+static const uint32_t test_shift2_cnt[] = {
+	32, 33, 63, 64, 65, UINT32_MAX,
+};
+
+/* 5 shift operations, each in the immediate and the register form */
+#define TEST_SHIFT2_NUM	(RTE_DIM(test_shift2_cnt) * 10)
+
+struct dummy_shift {
+	uint64_t in;
+	uint64_t out[TEST_SHIFT2_NUM];
+};
+
+/* r2 = r6; r2 <op>= cnt or r3; store r2 to the next out slot */
+#define TEST_SHIFT2_OP(cls, op, src, cnt) \
+	{ \
+		.code = ((cls) | EBPF_MOV | BPF_X), \
+		.dst_reg = EBPF_REG_2, \
+		.src_reg = EBPF_REG_6, \
+	}, \
+	{ \
+		.code = ((cls) | (op) | (src)), \
+		.dst_reg = EBPF_REG_2, \
+		.src_reg = ((src) == BPF_X) ? EBPF_REG_3 : 0, \
+		.imm = ((src) == BPF_K) ? (cnt) : 0, \
+	}, \
+	{ \
+		.code = (BPF_STX | BPF_MEM | EBPF_DW), \
+		.dst_reg = EBPF_REG_1, \
+		.src_reg = EBPF_REG_2, \
+		.off = offsetof(struct dummy_shift, out[0]), \
+	}, \
+	{ \
+		.code = (EBPF_ALU64 | BPF_ADD | BPF_K), \
+		.dst_reg = EBPF_REG_1, \
+		.imm = sizeof(uint64_t), \
+	}
+
+/* r3 = cnt sign-extended; all 5 operations in both forms */
+#define TEST_SHIFT2_CNT(cnt) \
+	{ \
+		.code = (EBPF_ALU64 | EBPF_MOV | BPF_K), \
+		.dst_reg = EBPF_REG_3, \
+		.imm = (cnt), \
+	}, \
+	TEST_SHIFT2_OP(BPF_ALU, BPF_LSH, BPF_K, cnt), \
+	TEST_SHIFT2_OP(BPF_ALU, BPF_LSH, BPF_X, cnt), \
+	TEST_SHIFT2_OP(BPF_ALU, BPF_RSH, BPF_K, cnt), \
+	TEST_SHIFT2_OP(BPF_ALU, BPF_RSH, BPF_X, cnt), \
+	TEST_SHIFT2_OP(EBPF_ALU64, BPF_LSH, BPF_K, cnt), \
+	TEST_SHIFT2_OP(EBPF_ALU64, BPF_LSH, BPF_X, cnt), \
+	TEST_SHIFT2_OP(EBPF_ALU64, BPF_RSH, BPF_K, cnt), \
+	TEST_SHIFT2_OP(EBPF_ALU64, BPF_RSH, BPF_X, cnt), \
+	TEST_SHIFT2_OP(EBPF_ALU64, EBPF_ARSH, BPF_K, cnt), \
+	TEST_SHIFT2_OP(EBPF_ALU64, EBPF_ARSH, BPF_X, cnt)
+
+static const struct ebpf_insn test_shift2_prog[] = {
+
+	{
+		.code = (BPF_LDX | BPF_MEM | EBPF_DW),
+		.dst_reg = EBPF_REG_6,
+		.src_reg = EBPF_REG_1,
+		.off = offsetof(struct dummy_shift, in),
+	},
+	/* the same counts as in test_shift2_cnt */
+	TEST_SHIFT2_CNT(32),
+	TEST_SHIFT2_CNT(33),
+	TEST_SHIFT2_CNT(63),
+	TEST_SHIFT2_CNT(64),
+	TEST_SHIFT2_CNT(65),
+	TEST_SHIFT2_CNT(UINT32_MAX),
+	/* return 1 */
+	{
+		.code = (BPF_ALU | EBPF_MOV | BPF_K),
+		.dst_reg = EBPF_REG_0,
+		.imm = 1,
+	},
+	{
+		.code = (BPF_JMP | EBPF_EXIT),
+	},
+};
+
+static void
+test_shift2_prepare(void *arg)
+{
+	struct dummy_shift *ds;
+
+	ds = arg;
+
+	memset(ds, 0, sizeof(*ds));
+	/* set the sign and low bits of both widths */
+	ds->in = rte_rand() | 1ULL << 63 | 1ULL << 31 | 1;
+}
+
+static int
+test_shift2_check(uint64_t rc, const void *arg)
+{
+	uint32_t c32, c64, i, n, v32;
+	uint64_t v;
+	const struct dummy_shift *dst;
+	struct dummy_shift dse;
+
+	dst = arg;
+	memset(&dse, 0, sizeof(dse));
+
+	v = dst->in;
+	v32 = v;
+	dse.in = v;
+
+	n = 0;
+	for (i = 0; i != RTE_DIM(test_shift2_cnt); i++) {
+		c32 = test_shift2_cnt[i] & TEST_SHIFT32_MASK;
+		c64 = test_shift2_cnt[i] & TEST_SHIFT64_MASK;
+
+		dse.out[n++] = v32 << c32;
+		dse.out[n++] = v32 << c32;
+		dse.out[n++] = v32 >> c32;
+		dse.out[n++] = v32 >> c32;
+		dse.out[n++] = v << c64;
+		dse.out[n++] = v << c64;
+		dse.out[n++] = v >> c64;
+		dse.out[n++] = v >> c64;
+		dse.out[n++] = (int64_t)v >> c64;
+		dse.out[n++] = (int64_t)v >> c64;
+	}
+
+	return cmp_res(__func__, 1, rc, &dse, dst, sizeof(dse));
+}
+
 /* jmp test-cases */
 static const struct ebpf_insn test_jump1_prog[] = {
 
@@ -2972,6 +3104,20 @@ static const struct bpf_test tests[] = {
 		},
 		.prepare = test_shift1_prepare,
 		.check_result = test_shift1_check,
+	},
+	{
+		.name = "test_shift2",
+		.arg_sz = sizeof(struct dummy_shift),
+		.prm = {
+			.ins = test_shift2_prog,
+			.nb_ins = RTE_DIM(test_shift2_prog),
+			.prog_arg = {
+				.type = RTE_BPF_ARG_PTR,
+				.size = sizeof(struct dummy_shift),
+			},
+		},
+		.prepare = test_shift2_prepare,
+		.check_result = test_shift2_check,
 	},
 	{
 		.name = "test_jump1",
