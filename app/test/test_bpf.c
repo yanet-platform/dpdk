@@ -320,6 +320,64 @@ test_load1_check(uint64_t rc, const void *arg)
 	return cmp_res(__func__, v, rc, dft, dft, sizeof(*dft));
 }
 
+/*
+ * load with a variable offset bounded only by a 32-bit AND:
+ * the verifier has to keep the and32 result within the mask
+ * for the access to stay inside the argument.
+ */
+static const struct ebpf_insn test_load2_prog[] = {
+
+	{
+		.code = (BPF_LDX | BPF_MEM | BPF_W),
+		.dst_reg = EBPF_REG_2,
+		.src_reg = EBPF_REG_1,
+		.off = offsetof(struct dummy_offset, u32),
+	},
+	{
+		.code = (BPF_ALU | BPF_AND | BPF_K),
+		.dst_reg = EBPF_REG_2,
+		.imm = sizeof(uint64_t) - 1,
+	},
+	{
+		.code = (EBPF_ALU64 | BPF_ADD | BPF_X),
+		.dst_reg = EBPF_REG_1,
+		.src_reg = EBPF_REG_2,
+	},
+	{
+		.code = (BPF_LDX | BPF_MEM | BPF_B),
+		.dst_reg = EBPF_REG_0,
+		.src_reg = EBPF_REG_1,
+		.off = offsetof(struct dummy_offset, u64),
+	},
+	{
+		.code = (BPF_JMP | EBPF_EXIT),
+	},
+};
+
+static void
+test_load2_prepare(void *arg)
+{
+	struct dummy_offset *df;
+
+	df = arg;
+
+	memset(df, 0, sizeof(*df));
+	df->u64 = 0x8877665544332211;
+	df->u32 = TEST_FILL_1;
+}
+
+static int
+test_load2_check(uint64_t rc, const void *arg)
+{
+	uint64_t v;
+	const struct dummy_offset *dft;
+
+	dft = arg;
+	v = ((const uint8_t *)&dft->u64)[dft->u32 & (sizeof(uint64_t) - 1)];
+
+	return cmp_res(__func__, v, rc, dft, dft, sizeof(*dft));
+}
+
 /* load immediate test-cases */
 static const struct ebpf_insn test_ldimm1_prog[] = {
 
@@ -2930,6 +2988,20 @@ static const struct bpf_test tests[] = {
 		},
 		.prepare = test_load1_prepare,
 		.check_result = test_load1_check,
+	},
+	{
+		.name = "test_load2",
+		.arg_sz = sizeof(struct dummy_offset),
+		.prm = {
+			.ins = test_load2_prog,
+			.nb_ins = RTE_DIM(test_load2_prog),
+			.prog_arg = {
+				.type = RTE_BPF_ARG_PTR,
+				.size = sizeof(struct dummy_offset),
+			},
+		},
+		.prepare = test_load2_prepare,
+		.check_result = test_load2_check,
 	},
 	{
 		.name = "test_ldimm1",
