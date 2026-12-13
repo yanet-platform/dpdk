@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-#define RTE_ETHDEV_QUEUE_STAT_CNTRS 16 /* max 256 */
+#define RTE_ETHDEV_QUEUE_STAT_CNTRS 128 /* max 256 */
 
 /**
  * @internal
