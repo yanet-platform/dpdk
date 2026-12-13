@@ -99,6 +99,8 @@ rte_mempool_op_populate_helper(struct rte_mempool *mp, unsigned int flags,
 {
 	char *va = vaddr;
 	size_t total_elt_sz, pg_sz;
+	size_t page_slack = 0;
+	size_t shift = 0;
 	size_t off;
 	unsigned int i;
 	void *obj;
@@ -110,6 +112,16 @@ rte_mempool_op_populate_helper(struct rte_mempool *mp, unsigned int flags,
 
 	total_elt_sz = mp->header_size + mp->elt_size + mp->trailer_size;
 
+	/*
+	 * Vary repeated object offsets within a chunk using only unused
+	 * page space. Keep the page stride for single-object pages.
+	 */
+	if (flags == 0 && iova != RTE_BAD_IOVA && total_elt_sz != 0 &&
+			total_elt_sz <= pg_sz / 2 &&
+			(mp->flags & RTE_MEMPOOL_F_NO_SPREAD) == 0 &&
+			rte_mempool_get_ops(mp->ops_index)->populate == NULL)
+		page_slack = pg_sz % total_elt_sz;
+
 	if (flags & RTE_MEMPOOL_POPULATE_F_ALIGN_OBJ)
 		off = total_elt_sz - (((uintptr_t)(va - 1) % total_elt_sz) + 1);
 	else
@@ -118,10 +130,17 @@ rte_mempool_op_populate_helper(struct rte_mempool *mp, unsigned int flags,
 		/* avoid objects to cross page boundaries */
 		if (check_obj_bounds(va + off, pg_sz, total_elt_sz) < 0) {
 			off += RTE_PTR_ALIGN_CEIL(va + off, pg_sz) - (va + off);
-			if (flags & RTE_MEMPOOL_POPULATE_F_ALIGN_OBJ)
+			if (flags & RTE_MEMPOOL_POPULATE_F_ALIGN_OBJ) {
 				off += total_elt_sz -
 					(((uintptr_t)(va + off - 1) %
 						total_elt_sz) + 1);
+			} else if (page_slack != 0 && i != 0 &&
+					off <= len && len - off >= pg_sz) {
+				shift += RTE_MEMPOOL_ALIGN;
+				if (shift > page_slack)
+					shift = 0;
+				off += shift;
+			}
 		}
 
 		if (off + total_elt_sz > len)

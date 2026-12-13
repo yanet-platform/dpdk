@@ -836,6 +836,87 @@ exit:
 	return ret;
 }
 
+static void
+collect_page_obj(struct rte_mempool *mp __rte_unused, void *arg,
+		void *obj, unsigned int i)
+{
+	void **objs = arg;
+
+	objs[i] = obj;
+}
+
+/* One slot at each end of the chunk, with two full pages in between. */
+static int
+check_page_spread(unsigned int per_page, unsigned int flags, size_t step)
+{
+	const size_t page = RTE_PGSIZE_2M;
+	const unsigned int elt_size = page / (per_page + 1);
+	const size_t stride = rte_mempool_calc_obj_size(elt_size, flags, NULL);
+	const size_t starts[] = {
+		page - stride, page + step, 2 * page + 2 * step, 3 * page,
+	};
+	const unsigned int count = 2 * per_page + 2;
+	const struct rte_memzone *mz = NULL;
+	struct rte_mempool *mp;
+	void *objs[6];
+	unsigned int i, j, n = 0;
+	size_t pg_sz, off;
+	int ret = TEST_SKIPPED;
+
+	mp = rte_mempool_create_empty("page_spread", RTE_DIM(objs), elt_size, 0, 0,
+			SOCKET_ID_ANY, flags);
+	RTE_TEST_ASSERT_NOT_NULL(mp, "Cannot create mempool");
+	RTE_TEST_ASSERT_SUCCESS(rte_mempool_get_page_size(mp, &pg_sz),
+			"Cannot get mempool page size");
+	if (pg_sz != page) {
+		printf("Page spread test requires 2 MiB pages\n");
+		goto exit;
+	}
+	mz = rte_memzone_reserve_aligned("page_spread", 4 * page, SOCKET_ID_ANY,
+			RTE_MEMZONE_2MB | RTE_MEMZONE_IOVA_CONTIG, page);
+	if (mz == NULL || mz->iova == RTE_BAD_IOVA) {
+		printf("Cannot reserve four IOVA-contiguous 2 MiB pages\n");
+		goto exit;
+	}
+
+	ret = rte_mempool_populate_iova(mp, RTE_PTR_ADD(mz->addr, starts[0]),
+			mz->iova + starts[0], 2 * page + 2 * stride, NULL, NULL);
+	RTE_TEST_ASSERT(ret == (int)count, "Expected %u objects, got %d", count, ret);
+	RTE_TEST_ASSERT_EQUAL(rte_mempool_obj_iter(mp, collect_page_obj, objs),
+			count, "Unexpected object count");
+	for (i = 0; i < RTE_DIM(starts); i++) {
+		unsigned int slots = (i == 1 || i == 2) ? per_page : 1;
+
+		for (j = 0; j < slots; j++, n++) {
+			off = starts[i] + j * stride + mp->header_size;
+			RTE_TEST_ASSERT(objs[n] == RTE_PTR_ADD(mz->addr, off) &&
+					rte_is_aligned(objs[n], RTE_MEMPOOL_ALIGN),
+					"Unexpected address for object %u", n);
+			RTE_TEST_ASSERT_EQUAL(rte_mempool_virt2iova(objs[n]),
+					mz->iova + off, "Wrong IOVA for object %u", n);
+		}
+	}
+	ret = TEST_SUCCESS;
+exit:
+	rte_mempool_free(mp);
+	rte_memzone_free(mz);
+	return ret;
+}
+
+static int
+test_mempool_page_spread(void)
+{
+	int ret;
+
+	ret = check_page_spread(2, 0, RTE_MEMPOOL_ALIGN);
+	if (ret != TEST_SUCCESS)
+		return ret;
+	ret = check_page_spread(2, RTE_MEMPOOL_F_NO_SPREAD, 0);
+	if (ret != TEST_SUCCESS)
+		return ret;
+	return check_page_spread(1, 0, 0);
+}
+
 #pragma pop_macro("RTE_TEST_TRACE_FAILURE")
 
 static int
@@ -1123,3 +1204,4 @@ err:
 }
 
 REGISTER_FAST_TEST(mempool_autotest, false, true, test_mempool);
+REGISTER_FAST_TEST(mempool_page_spread_autotest, false, true, test_mempool_page_spread);
